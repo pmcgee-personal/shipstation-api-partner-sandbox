@@ -1,25 +1,24 @@
-# Use a lightweight Linux base with bash and curl
-FROM alpine:3.18
+# Lightweight Linux base with bash and curl (3.18 is end-of-life, so use a supported release)
+FROM alpine:3.22
 
-# Set working directory inside container
 WORKDIR /app
 
-# Install runtime dependencies:
-# - bash: to run shell scripts
-# - curl: likely needed for API calls in your script
-# - jq: for JSON parsing (you mentioned it's installed)
-RUN apk add --no-cache bash curl jq util-linux
+# Runtime dependencies:
+# - bash:       runs the script
+# - curl, jq:   API calls and JSON parsing
+# - util-linux: provides uuidgen
+# - python3:    used by the freight step to compute the next weekday ship date
+RUN apk add --no-cache bash curl jq util-linux python3
 
-# Copy your entire project into the container
-COPY . .
-
-# Make the script executable inside the container
+# Copy only the script, not the whole repo (keeps .git, .env etc. out of the image)
+COPY partner-sandbox-demo.sh .
 RUN chmod +x partner-sandbox-demo.sh
 
-# Set API key as an environment variable
-# Development: pass it at runtime with -e flag
-# Production: use secrets management (covered later)
-ENV PARTNER_API_KEY=""
+# Run as a non-root user
+RUN adduser -D demo
+USER demo
 
-# Default entry point is the shell script
+# Credentials are NOT baked into the image. Pass them at runtime:
+#   PARTNER_API_KEY                           (required)
+#   FREIGHT_CLIENT_ID / FREIGHT_CLIENT_SECRET (optional, enables the freight step)
 ENTRYPOINT ["./partner-sandbox-demo.sh"]

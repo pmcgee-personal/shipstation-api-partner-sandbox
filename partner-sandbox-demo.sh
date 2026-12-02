@@ -10,6 +10,7 @@
 #   2. Create a warehouse (with origin address)
 #   3. Register shipping carriers (enable rating/label services)
 #   4. Request rates and create labels using the registered carriers
+#   5. (Optional) Attach a freight (LTL) account to the seller and get a quote
 #
 # The script exercises this flow against the ShipStation API using a partner sandbox
 # account. Note: the sandbox environment has eventual consistency delays
@@ -19,7 +20,15 @@
 #   PARTNER_API_KEY  - API key for the sandbox partner account
 #
 # Optional env vars:
-#   BASE_URL         - API base URL (default: https://api.shipengine.com)
+#   BASE_URL              - API base URL (default: https://api.shipengine.com)
+#
+# Optional env vars (freight / LTL). Not every integrator has a freight account.
+# If none are set and the script is run in a terminal, you will be asked at the
+# end whether you want to add freight. With no terminal (CI), freight is skipped.
+#   FREIGHT_CLIENT_ID     - OAuth client ID issued by the freight provider (speedship / WWEX)
+#   FREIGHT_CLIENT_SECRET - OAuth client secret issued by the freight provider (speedship / WWEX)
+#
+# Do not run this script with `bash -x` / `set -x`: it would print the secret.
 
 set -euo pipefail
 
@@ -139,6 +148,113 @@ seller_post() {
     return 1
   fi
   echo "  ${HTTP_CODE} OK"
+}
+
+# --- Freight helpers (optional step 7) ---
+
+FREIGHT_ACCOUNT_ID=""
+
+# Like seller_post, but the body is sent on stdin so the client secret never
+# shows up in the process list (`ps`).
+seller_post_stdin() {
+  local url="$1"
+  local body="$2"
+
+  echo ""
+  echo "=== POST ${url}"
+  RESPONSE=$(printf '%s' "$body" | curl -s -w "\n%{http_code}" -X POST "$url" \
+    -H "Content-Type: application/json" \
+    -H "api-key: ${PARTNER_API_KEY}" \
+    -H "on-behalf-of: ${ACCOUNT_ID}" \
+    --data-binary @-)
+
+  HTTP_CODE=$(echo "$RESPONSE" | tail -1)
+  BODY=$(echo "$RESPONSE" | sed '$d')
+
+  if [[ "$HTTP_CODE" -lt 200 || "$HTTP_CODE" -ge 300 ]]; then
+    echo "  FAILED: ${HTTP_CODE} ${BODY}"
+    return 1
+  fi
+  echo "  ${HTTP_CODE} OK"
+}
+
+# Ask the user for freight credentials. Returns 1 (and sets nothing) if there is
+# no terminal or the user declines.
+prompt_freight_credentials() {
+  [[ -t 0 ]] || return 1
+  local ans
+  read -r -p "Connect a freight (LTL) account too? [y/N] " ans
+  [[ "$ans" =~ ^[Yy] ]] || return 1
+  read -r -p "Client ID: " FREIGHT_CLIENT_ID
+  read -r -s -p "Client secret (hidden): " FREIGHT_CLIENT_SECRET
+  echo
+}
+
+# Step 7a: attach the seller's own freight account. Step 7b: request a quote.
+connect_freight_and_quote() {
+  local provider="speedship"   # freight provider is always speedship (WWEX)
+
+  # 7a. Connect. The provider verifies the credentials before they are stored,
+  # so a 201 means the account can be quoted against immediately.
+  local connect_body
+  connect_body=$(jq -n \
+    --arg code "$provider" \
+    --arg id "$FREIGHT_CLIENT_ID" \
+    --arg secret "$FREIGHT_CLIENT_SECRET" \
+    --arg nick "freight-${UNIQUE}" \
+    '{freight_provider_code: $code, client_id: $id, client_secret: $secret, nickname: $nick}')
+
+  seller_post_stdin "${BASE_URL}/v2/freight/provider_accounts" "$connect_body" || {
+    echo "  Freight: CONNECT FAILED"
+    ANY_FAILED=true
+    return
+  }
+  FREIGHT_ACCOUNT_ID=$(echo "$BODY" | jq -r '.freight_provider_account_id')
+  echo "  Freight Provider Carrier ID: ${FREIGHT_ACCOUNT_ID}"
+
+  # 7b. Quote. The ship date must not be in the past (carriers reject it with
+  # "A field value is outside the allowed range"), so use the next weekday.
+  local ship_date
+  ship_date=$(python3 -c 'import datetime as d
+x = d.date.today() + d.timedelta(1)
+while x.weekday() > 4:
+    x += d.timedelta(1)
+print(x.isoformat() + "T00:00:00Z")')
+
+  local quote_body
+  quote_body=$(jq -n \
+    --arg acct "$FREIGHT_ACCOUNT_ID" \
+    --arg date "$ship_date" \
+    --argjson from "$TEST_ADDRESS" \
+    --argjson to "$DEST_ADDRESS" '
+    {
+      freight_provider_account_id: $acct,
+      shipment_date: $date,
+      ship_from: ($from + {location_type: "commercial"}),
+      ship_to:   ($to   + {location_type: "commercial"}),
+      handling_units: [{
+        type: "pallet", quantity: 2, length: 48, width: 40, height: 52,
+        dimension_unit: "inch", stackable: false,
+        commodities: [{
+          description: "Test goods", quantity: 24, weight: 310,
+          weight_unit: "pound", freight_class: "125", packaging_type: "carton"
+        }]
+      }],
+      accessorials: {liftgate_delivery: true, notify_before_delivery: true}
+    }')
+
+  seller_post_stdin "${BASE_URL}/v2/freight/quotes" "$quote_body" || {
+    echo "  Freight: QUOTE FAILED"
+    ANY_FAILED=true
+    return
+  }
+
+  if [[ "$(echo "$BODY" | jq '.quotes // [] | length')" -eq 0 ]]; then
+    echo "  No carrier can serve this lane with this account"
+    return
+  fi
+  echo "$BODY" | jq -r '.quotes[] | "  \(.carrier_name) / \(.service_name): $\(.total_charges) (\(.transit_days)d) offer_id=\(.offer_id)"'
+  echo "  Freight: OK"
 }
 
 # --- Step 1: Create a seller account ---
@@ -347,6 +463,28 @@ get_rates_and_label "USPS (via Stamps.com)" "$STAMPS_CARRIER_ID" "$DEST_ADDRESS"
 get_rates_and_label "DHL Express" "$DHL_CARRIER_ID" "$INTL_DEST_ADDRESS" "true"
 get_rates_and_label "UPS" "$UPS_CARRIER_ID" "$DEST_ADDRESS" "false"
 
+# --- Step 7 (optional): freight ---
+#
+# Attach the seller's own freight account (provider OAuth client_id/secret) to the
+# account created in Step 1, then request an LTL quote. Credentials come from the
+# FREIGHT_* env vars, or are prompted for when run in a terminal. Integrators
+# without a freight account just decline and nothing else changes.
+#
+
+if [[ -z "${FREIGHT_CLIENT_ID:-}" && -z "${FREIGHT_CLIENT_SECRET:-}" ]]; then
+  prompt_freight_credentials || true
+fi
+
+if [[ -n "${FREIGHT_CLIENT_ID:-}" && -n "${FREIGHT_CLIENT_SECRET:-}" ]]; then
+  connect_freight_and_quote
+elif [[ -n "${FREIGHT_CLIENT_ID:-}${FREIGHT_CLIENT_SECRET:-}" ]]; then
+  echo ""
+  echo "WARNING: set both FREIGHT_CLIENT_ID and FREIGHT_CLIENT_SECRET; skipping freight"
+else
+  echo ""
+  echo "=== Freight: skipped"
+fi
+
 # --- Summary ---
 
 if [[ "$ANY_FAILED" == "true" ]]; then
@@ -363,9 +501,15 @@ echo "  Warehouse ID:    ${WAREHOUSE_ID}"
 echo "  USPS Carrier ID: ${STAMPS_CARRIER_ID}"
 echo "  DHL Carrier ID:  ${DHL_CARRIER_ID}"
 echo "  UPS Carrier ID:  ${UPS_CARRIER_ID}"
+if [[ -n "$FREIGHT_ACCOUNT_ID" ]]; then
+  echo "  SpeedShip Carrier ID: ${FREIGHT_ACCOUNT_ID}"
+fi
 echo ""
 echo "Next steps:"
 echo "  - Use these carrier IDs in /v1/rates requests to get available services"
 echo "  - Pass a selected rate to /v1/labels to create a shipping label"
+if [[ -n "$FREIGHT_ACCOUNT_ID" ]]; then
+  echo "  - Use the freight_provider_account_id with /v2/freight/quotes, then book an offer_id"
+fi
 echo "  - Use the Partner API documentation to explore managing seller accounts (https://docs.shipstation.com/apis/shipengine/docs/partners/partner-integration-guide)"
 echo "  - Use the ShipStation API documentation to explore managing shipments, labels, tracking and more (https://docs.shipstation.com/apis/shipengine/docs/getting-started/get-started)"
