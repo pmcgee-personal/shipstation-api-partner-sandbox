@@ -1,5 +1,5 @@
 # Lightweight Linux base with bash and curl (3.18 is end-of-life, so use a supported release)
-FROM alpine:3.22
+FROM alpine:3.25
 
 WORKDIR /app
 
